@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+"""Run Claude Code and print the conversation on the receipt printer.
+
+Takes the same arguments as `claude`. Replies print while they stream. Printing stops when you quit. Set
+FOLLOW_ARGS to change how follow.py prints; the default is "--cut".
+"""
+import json
+import os
+import shlex
+import signal
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+LOG = Path.home() / ".cache" / "claude-print.log"
+
+
+def mark(pointer):
+    """SessionStart hook: note which log the session writes to, and its size."""
+    path = json.load(sys.stdin)["transcript_path"]
+    size = os.path.getsize(path) if os.path.exists(path) else 0
+    if pointer.exists():
+        new = pointer.with_suffix(".new")
+        new.write_text(json.dumps({"path": path, "size": size}))
+        new.replace(pointer)
+
+
+def main():
+    if sys.argv[1:2] == ["--mark"]:
+        return mark(Path(sys.argv[2]))
+    LOG.parent.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="claude-print-") as tmp, open(LOG, "w") as log:
+        pointer = Path(tmp) / "session"
+        pointer.touch()
+        stream = Path(tmp) / "stream"
+        stream.touch()
+        command = shlex.join([sys.executable, str(HERE / "claude-print"), "--mark", str(pointer)])
+        # Claude waits for this one before showing each batch of lines, so keep it quick.
+        tee = f"{{ cat; echo; }} >> {shlex.quote(str(stream))}"
+        hook = {"hooks": {event: [{"hooks": [{"type": "command", "command": c}]}]
+                          for event, c in (("SessionStart", command), ("MessageDisplay", tee))}}
+        follower = subprocess.Popen(
+            [HERE / ".venv/bin/python", "-u", HERE / "follow.py", "--pointer", pointer,
+             *shlex.split(os.environ.get("FOLLOW_ARGS", "--cut"))],
+            stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+        # Ctrl+C belongs to claude; a handler (unlike SIG_IGN) isn't inherited by it.
+        signal.signal(signal.SIGINT, lambda *_: None)
+        try:
+            code = subprocess.call(["claude", "--settings", json.dumps(hook), *sys.argv[1:]])
+        finally:
+            pointer.unlink()
+            try:
+                follower.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                follower.terminate()
+    problems = [s for s in LOG.read_text().splitlines()
+                if s.startswith(("Waiting for printer", "Gave up", "Traceback"))]
+    if problems:
+        print(f"claude-print: {problems[-1]} (see {LOG})", file=sys.stderr)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
